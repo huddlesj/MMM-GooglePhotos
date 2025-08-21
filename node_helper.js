@@ -90,18 +90,34 @@ module.exports = NodeHelper.create({
     }
 
     // Initialize Photos API client with new scopes
-    this.photosClient = google.photoslibrary({ 
-      version: 'v1', 
-      auth: this.oauth2Client 
-    });
+    // Note: google.photoslibrary might not be available in all googleapis versions
+    // We'll use direct HTTP requests as fallback
+    try {
+      this.photosClient = google.photoslibrary({ 
+        version: 'v1', 
+        auth: this.oauth2Client 
+      });
+    } catch (error) {
+      this.log("Direct photoslibrary client not available, will use HTTP requests");
+      this.photosClient = null;
+    }
   },
 
   async loadPhotosLegacy() {
     // This method will likely fail with new API restrictions
     try {
-      const albumsResponse = await this.photosClient.albums.list({
-        pageSize: 50
-      });
+      let albumsResponse;
+      
+      if (this.photosClient) {
+        // Use googleapis client if available
+        albumsResponse = await this.photosClient.albums.list({
+          pageSize: 50
+        });
+      } else {
+        // Use direct HTTP request as fallback
+        const response = await this.makePhotosAPIRequest('https://photoslibrary.googleapis.com/v1/albums?pageSize=50');
+        albumsResponse = { data: response };
+      }
 
       if (!albumsResponse.data.albums) {
         this.log("No albums found or access denied");
@@ -113,12 +129,23 @@ module.exports = NodeHelper.create({
       for (const album of albumsResponse.data.albums) {
         if (this.config.albums.length === 0 || this.config.albums.includes(album.title)) {
           try {
-            const photosResponse = await this.photosClient.mediaItems.search({
-              requestBody: {
+            let photosResponse;
+            
+            if (this.photosClient) {
+              photosResponse = await this.photosClient.mediaItems.search({
+                requestBody: {
+                  albumId: album.id,
+                  pageSize: 100
+                }
+              });
+            } else {
+              // Use direct HTTP request
+              const response = await this.makePhotosAPIRequest('https://photoslibrary.googleapis.com/v1/mediaItems:search', 'POST', {
                 albumId: album.id,
                 pageSize: 100
-              }
-            });
+              });
+              photosResponse = { data: response };
+            }
 
             if (photosResponse.data.mediaItems) {
               allPhotos.push(...photosResponse.data.mediaItems);
@@ -136,6 +163,30 @@ module.exports = NodeHelper.create({
       this.error("Legacy photo loading failed (expected with new API):", error.message);
       // This is expected - fallback to picker API
     }
+  },
+
+  async makePhotosAPIRequest(url, method = 'GET', body = null) {
+    const fetch = require('node-fetch');
+    
+    const options = {
+      method: method,
+      headers: {
+        'Authorization': `Bearer ${this.oauth2Client.credentials.access_token}`,
+        'Content-Type': 'application/json'
+      }
+    };
+
+    if (body && method !== 'GET') {
+      options.body = JSON.stringify(body);
+    }
+
+    const response = await fetch(url, options);
+    
+    if (!response.ok) {
+      throw new Error(`Photos API request failed: ${response.status} ${response.statusText}`);
+    }
+
+    return await response.json();
   },
 
   handlePickerRequest() {
@@ -299,29 +350,44 @@ module.exports = NodeHelper.create({
       // Find or create album
       let album = this.albums.find(a => a.title === albumName);
       if (!album) {
-        const albumResponse = await this.photosClient.albums.create({
-          requestBody: { album: { title: albumName } }
-        });
+        let albumResponse;
+        
+        if (this.photosClient) {
+          albumResponse = await this.photosClient.albums.create({
+            requestBody: { album: { title: albumName } }
+          });
+        } else {
+          const response = await this.makePhotosAPIRequest('https://photoslibrary.googleapis.com/v1/albums', 'POST', {
+            album: { title: albumName }
+          });
+          albumResponse = { data: response };
+        }
+        
         album = albumResponse.data;
         this.albums.push(album);
       }
 
       // Upload photo
       const photoBuffer = fs.readFileSync(photoPath);
-      const uploadResponse = await this.photosClient.mediaItems.batchCreate({
-        requestBody: {
-          albumId: album.id,
-          newMediaItems: [{
-            description: `Uploaded from Magic Mirror at ${moment().format()}`,
-            simpleMediaItem: {
-              fileName: path.basename(photoPath),
-              uploadToken: photoBuffer.toString('base64')
-            }
-          }]
-        }
-      });
-
-      this.log("Photo uploaded successfully:", uploadResponse.data);
+      
+      if (this.photosClient) {
+        const uploadResponse = await this.photosClient.mediaItems.batchCreate({
+          requestBody: {
+            albumId: album.id,
+            newMediaItems: [{
+              description: `Uploaded from Magic Mirror at ${moment().format()}`,
+              simpleMediaItem: {
+                fileName: path.basename(photoPath),
+                uploadToken: photoBuffer.toString('base64')
+              }
+            }]
+          }
+        });
+        this.log("Photo uploaded successfully:", uploadResponse.data);
+      } else {
+        // Direct HTTP upload (more complex, requires multi-step process)
+        this.log("HTTP upload not implemented yet - please use googleapis client");
+      }
       
     } catch (error) {
       this.error("Upload failed:", error.message);
